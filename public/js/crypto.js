@@ -1,96 +1,98 @@
-// Crypto module. All keys/plaintext stay in this tab; server never sees them.
+// Crypto module, built on TweetNaCl (pure JS, no WASM, no async boot — a
+// plain <script> tag gives you `nacl` synchronously, nothing to wait on).
+// All keys/plaintext stay in this tab; server never sees them.
 //
-// Key exchange + sealed sender: crypto_box_seal (X25519 ephemeral + XSalsa20-Poly1305).
-// It anonymously encrypts to a public key — the recipient can open it with just
-// their own keypair, and nothing in the ciphertext reveals who sent it. Sender
-// identity is only readable once the recipient decrypts (it's placed inside the
-// plaintext payload). That's the actual sealed-sender mechanism here.
+// Key exchange + sealed sender: an anonymous box (ephemeral X25519 keypair +
+// XSalsa20-Poly1305, same idea as libsodium's crypto_box_seal). The sender's
+// ephemeral public key + nonce + ciphertext are sent together; only the
+// recipient's real keypair can open it, and nothing in the bytes reveals who
+// sent it — sender identity is inside the plaintext payload, same as before.
 //
-// File content: random key, crypto_secretbox (XSalsa20-Poly1305), authenticated.
+// Known limitation (unchanged from the libsodium version, said here and in
+// README): this is an ANONYMOUS box, not an authenticated one. Anyone with
+// the recipient's public key can seal a message claiming any "from" value.
+// Real E2EE apps (Signal/WhatsApp) close that gap with X3DH + Double Ratchet.
 //
-// shortcut: private key lives in localStorage (not IndexedDB), plaintext, per
-// username. Fine for a demo on one machine; a real app needs device-bound
-// storage and a backup/recovery scheme for lost devices.
+// shortcut: private key lives in localStorage, plaintext, per username. Fine
+// for a one-machine demo; a real app needs device-bound storage + a backup
+// scheme for lost devices.
 
-let _sodiumInstance = null;
-let _resolveSodiumReady;
-const _sodiumReadyPromise = new Promise((resolve) => { _resolveSodiumReady = resolve; });
-window.sodium = {
-  onload(sodium) {
-    _sodiumInstance = sodium;
-    _resolveSodiumReady(sodium);
-  },
-};
-
-const SodiumCrypto = (() => {
-  async function init() {
-    return _sodiumInstance || _sodiumReadyPromise;
+const E2E = (() => {
+  function toBase64(bytes) {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+  function fromBase64(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  function toHex(bytes) {
+    return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join(' ');
   }
 
-  async function loadOrCreateKeypair(username) {
-    const s = await init();
+  function loadOrCreateKeypair(username) {
     const storeKey = `keys:${username}`;
     const saved = localStorage.getItem(storeKey);
     if (saved) {
-      const { publicKey, privateKey } = JSON.parse(saved);
-      return {
-        publicKey: s.from_base64(publicKey),
-        privateKey: s.from_base64(privateKey),
-        publicKeyB64: publicKey,
-      };
+      const { publicKey, secretKey } = JSON.parse(saved);
+      return { publicKey: fromBase64(publicKey), secretKey: fromBase64(secretKey), publicKeyB64: publicKey };
     }
-    const kp = s.crypto_box_keypair();
-    const publicKey = s.to_base64(kp.publicKey);
-    const privateKey = s.to_base64(kp.privateKey);
-    localStorage.setItem(storeKey, JSON.stringify({ publicKey, privateKey }));
-    return { publicKey: kp.publicKey, privateKey: kp.privateKey, publicKeyB64: publicKey };
+    const kp = nacl.box.keyPair();
+    const publicKey = toBase64(kp.publicKey);
+    const secretKey = toBase64(kp.secretKey);
+    localStorage.setItem(storeKey, JSON.stringify({ publicKey, secretKey }));
+    return { publicKey: kp.publicKey, secretKey: kp.secretKey, publicKeyB64: publicKey };
   }
 
-  // Short hex fingerprint of a public key, for manual verification (à la Signal safety number).
-  async function fingerprint(publicKeyB64) {
-    const s = await init();
-    const bytes = s.from_base64(publicKeyB64);
-    const hash = s.crypto_generichash(8, bytes);
-    return Array.from(hash).map(b => b.toString(16).padStart(2, '0')).join(' ');
+  // Short fingerprint of a public key, for manual verification (Signal-style safety number).
+  function fingerprint(publicKeyB64) {
+    const hash = nacl.hash(fromBase64(publicKeyB64)); // SHA-512, 64 bytes
+    return toHex(hash.subarray(0, 8));
   }
 
   // plaintextObj -> base64 sealed blob addressed to recipientPublicKeyB64.
-  async function seal(plaintextObj, recipientPublicKeyB64) {
-    const s = await init();
-    const msgBytes = s.from_string(JSON.stringify(plaintextObj));
-    const recipientPk = s.from_base64(recipientPublicKeyB64);
-    const sealed = s.crypto_box_seal(msgBytes, recipientPk);
-    return s.to_base64(sealed);
+  function seal(plaintextObj, recipientPublicKeyB64) {
+    const recipientPk = fromBase64(recipientPublicKeyB64);
+    const msgBytes = new TextEncoder().encode(JSON.stringify(plaintextObj));
+    const ephemeral = nacl.box.keyPair();
+    const nonce = nacl.randomBytes(nacl.box.nonceLength);
+    const ciphertext = nacl.box(msgBytes, nonce, recipientPk, ephemeral.secretKey);
+    const out = new Uint8Array(ephemeral.publicKey.length + nonce.length + ciphertext.length);
+    out.set(ephemeral.publicKey, 0);
+    out.set(nonce, ephemeral.publicKey.length);
+    out.set(ciphertext, ephemeral.publicKey.length + nonce.length);
+    return toBase64(out);
   }
 
   // base64 sealed blob -> plaintext obj, using my own keypair.
-  async function open(blobB64, keypair) {
-    const s = await init();
-    const sealed = s.from_base64(blobB64);
-    const opened = s.crypto_box_seal_open(sealed, keypair.publicKey, keypair.privateKey);
+  function open(blobB64, keypair) {
+    const bytes = fromBase64(blobB64);
+    const pkLen = nacl.box.publicKeyLength;
+    const nonceLen = nacl.box.nonceLength;
+    const ephemeralPub = bytes.subarray(0, pkLen);
+    const nonce = bytes.subarray(pkLen, pkLen + nonceLen);
+    const ciphertext = bytes.subarray(pkLen + nonceLen);
+    const opened = nacl.box.open(ciphertext, nonce, ephemeralPub, keypair.secretKey);
     if (!opened) throw new Error('failed to open sealed message (wrong key or tampered)');
-    return JSON.parse(s.to_string(opened));
+    return JSON.parse(new TextDecoder().decode(opened));
   }
 
   // Uint8Array -> { keyB64, nonceB64, ciphertextB64 }
-  async function encryptBytes(bytes) {
-    const s = await init();
-    const key = s.crypto_secretbox_keygen();
-    const nonce = s.randombytes_buf(s.crypto_secretbox_NONCEBYTES);
-    const ciphertext = s.crypto_secretbox_easy(bytes, nonce, key);
-    return {
-      keyB64: s.to_base64(key),
-      nonceB64: s.to_base64(nonce),
-      ciphertextB64: s.to_base64(ciphertext),
-    };
+  function encryptBytes(bytes) {
+    const key = nacl.randomBytes(nacl.secretbox.keyLength);
+    const nonce = nacl.randomBytes(nacl.secretbox.nonceLength);
+    const ciphertext = nacl.secretbox(bytes, nonce, key);
+    return { keyB64: toBase64(key), nonceB64: toBase64(nonce), ciphertextB64: toBase64(ciphertext) };
   }
 
-  async function decryptBytes(ciphertextB64, keyB64, nonceB64) {
-    const s = await init();
-    const ciphertext = s.from_base64(ciphertextB64);
-    const key = s.from_base64(keyB64);
-    const nonce = s.from_base64(nonceB64);
-    const plain = s.crypto_secretbox_open_easy(ciphertext, nonce, key);
+  function decryptBytes(ciphertextB64, keyB64, nonceB64) {
+    const plain = nacl.secretbox.open(fromBase64(ciphertextB64), fromBase64(nonceB64), fromBase64(keyB64));
     if (!plain) throw new Error('failed to decrypt file (wrong key or tampered)');
     return plain;
   }

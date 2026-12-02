@@ -1,8 +1,9 @@
 // UI wiring. All encryption happens here, in the browser, before anything
-// goes to fetch()/WebSocket. The server only ever sees ciphertext + a
-// recipient username.
+// goes to fetch(). The server only ever sees ciphertext + a recipient
+// username — new messages arrive by polling /api/inbox, not a live socket
+// (simplest thing that works for a demo; no connection state to debug).
 //
-// Known limitation (stated honestly, not hidden): crypto_box_seal is an
+// Known limitation (stated honestly, not hidden): the sealed box is an
 // ANONYMOUS encryption primitive — it hides the sender from the server and
 // from network observers, but it does not cryptographically authenticate
 // the "from" field inside the opened payload. Anyone who has your public
@@ -14,7 +15,6 @@
 let me = null;       // { username, keypair }
 let contacts = {};   // username -> { publicKey, fingerprint }
 let activeContact = null;
-let ws = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -42,7 +42,7 @@ async function login() {
   if (!username) return;
   $('login-error').textContent = '';
 
-  const keypair = await SodiumCrypto.loadOrCreateKeypair(username);
+  const keypair = await E2E.loadOrCreateKeypair(username);
   me = { username, keypair };
 
   const res = await fetch('/api/register', {
@@ -58,20 +58,14 @@ async function login() {
 
   loadContacts();
   $('me-username').textContent = username;
-  $('me-fingerprint').textContent = await SodiumCrypto.fingerprint(keypair.publicKeyB64);
+  $('me-fingerprint').textContent = await E2E.fingerprint(keypair.publicKeyB64);
 
   $('login-screen').classList.add('hidden');
   $('app-screen').classList.remove('hidden');
 
   renderContactList();
-  connectWs();
   await pullInbox();
-}
-
-function connectWs() {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}?user=${encodeURIComponent(me.username)}`);
-  ws.onmessage = (ev) => handleIncoming(JSON.parse(ev.data));
+  setInterval(pullInbox, 2000); // polling: simplest way to get new messages for a demo
 }
 
 async function pullInbox() {
@@ -91,12 +85,12 @@ async function handleIncoming(item) {
 }
 
 async function handleIncomingInner(item) {
-  const payload = await SodiumCrypto.open(item.blob, me.keypair);
+  const payload = await E2E.open(item.blob, me.keypair);
 
   const sender = payload.from;
   if (!contacts[sender]) {
     contacts[sender] = { publicKey: payload.fromPublicKey };
-    contacts[sender].fingerprint = await SodiumCrypto.fingerprint(payload.fromPublicKey);
+    contacts[sender].fingerprint = await E2E.fingerprint(payload.fromPublicKey);
     saveContacts();
     renderContactList();
   }
@@ -107,7 +101,7 @@ async function handleIncomingInner(item) {
   } else if (payload.type === 'file') {
     const fres = await fetch(`/api/file/${payload.fileId}`);
     const { blob: ciphertextB64 } = await fres.json();
-    const bytes = await SodiumCrypto.decryptBytes(ciphertextB64, payload.key, payload.nonce);
+    const bytes = await E2E.decryptBytes(ciphertextB64, payload.key, payload.nonce);
     const url = URL.createObjectURL(new Blob([bytes], { type: payload.mime || 'application/octet-stream' }));
     entry = { dir: 'in', type: 'file', filename: payload.filename, url, ts: payload.ts };
   } else {
@@ -165,7 +159,7 @@ async function addContact() {
   const res = await fetch(`/api/user/${encodeURIComponent(username)}`);
   if (!res.ok) { alert('user tidak ditemukan'); return; }
   const { publicKey } = await res.json();
-  contacts[username] = { publicKey, fingerprint: await SodiumCrypto.fingerprint(publicKey) };
+  contacts[username] = { publicKey, fingerprint: await E2E.fingerprint(publicKey) };
   saveContacts();
   $('contact-input').value = '';
   renderContactList();
@@ -184,7 +178,7 @@ async function sendText() {
     text,
     ts: Date.now(),
   };
-  const blob = await SodiumCrypto.seal(payload, contacts[activeContact].publicKey);
+  const blob = await E2E.seal(payload, contacts[activeContact].publicKey);
   await fetch('/api/send', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -198,7 +192,7 @@ async function sendText() {
 async function sendFile(file) {
   if (!activeContact) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const { keyB64, nonceB64, ciphertextB64 } = await SodiumCrypto.encryptBytes(bytes);
+  const { keyB64, nonceB64, ciphertextB64 } = await E2E.encryptBytes(bytes);
 
   const fres = await fetch('/api/file', {
     method: 'POST',
@@ -218,7 +212,7 @@ async function sendFile(file) {
     mime: file.type,
     ts: Date.now(),
   };
-  const blob = await SodiumCrypto.seal(payload, contacts[activeContact].publicKey);
+  const blob = await E2E.seal(payload, contacts[activeContact].publicKey);
   await fetch('/api/send', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

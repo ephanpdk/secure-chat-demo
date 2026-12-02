@@ -2,18 +2,14 @@
 // No sender_id field anywhere (sealed sender) — sender identity lives only
 // inside the encrypted blob, readable by the recipient after decryption.
 // In-memory only: restart wipes everything. Fine for a demo, not for prod.
+// New messages reach a client by polling /api/inbox, not a live socket —
+// simplest thing that works for a demo, nothing to reconnect or debug.
 const express = require('express');
-const http = require('http');
-const { WebSocketServer } = require('ws');
 const crypto = require('crypto');
 
 const app = express();
 app.use(express.json({ limit: '25mb' })); // allow base64 file blobs
 app.use(express.static(require('path').join(__dirname, '..', 'public')));
-app.use('/vendor/libsodium/modules-esm', express.static(require('path').join(__dirname, 'node_modules', 'libsodium-wrappers', 'dist', 'modules-esm')));
-app.get('/vendor/libsodium/modules-esm/libsodium.mjs', (req, res) => {
-  res.sendFile(require('path').join(__dirname, 'node_modules', 'libsodium', 'dist', 'modules-esm', 'libsodium.mjs'));
-});
 
 // username -> { publicKey }
 const users = new Map();
@@ -50,7 +46,6 @@ app.post('/api/send', (req, res) => {
   if (!users.has(to)) return res.status(404).json({ error: 'recipient not found' });
   const item = { id: crypto.randomUUID(), blob, ts: Date.now() };
   queue(to, item);
-  pushLive(to, item);
   res.json({ ok: true });
 });
 
@@ -77,24 +72,5 @@ app.get('/api/file/:id', (req, res) => {
   res.json({ blob });
 });
 
-const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
-const liveSockets = new Map(); // username -> ws
-
-wss.on('connection', (ws, req) => {
-  const url = new URL(req.url, 'http://x');
-  const username = url.searchParams.get('user');
-  if (!username || !users.has(username)) { ws.close(); return; }
-  liveSockets.set(username, ws);
-  ws.on('close', () => {
-    if (liveSockets.get(username) === ws) liveSockets.delete(username);
-  });
-});
-
-function pushLive(to, item) {
-  const ws = liveSockets.get(to);
-  if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(item));
-}
-
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log(`demo server on :${PORT}`));
+app.listen(PORT, () => console.log(`demo server on :${PORT}`));
