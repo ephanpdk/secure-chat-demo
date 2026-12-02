@@ -1,0 +1,14 @@
+{
+  "name": "secure-chat-demo",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "libsodium-wrappers": "^0.7.15",
+    "ws": "^8.18.0"
+  }
+}

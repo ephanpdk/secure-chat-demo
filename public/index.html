@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SecureChat Demo — E2EE + Sealed Sender</title>
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+
+<div id="login-screen" class="screen">
+  <div class="card">
+    <h1>SecureChat <span class="badge">DEMO</span></h1>
+    <p class="sub">End-to-end encrypted. Sealed sender. Server never sees plaintext.</p>
+    <input id="username-input" placeholder="pilih username" autocomplete="off">
+    <button id="login-btn">Masuk / Daftar</button>
+    <p id="login-error" class="error"></p>
+  </div>
+</div>
+
+<div id="app-screen" class="screen hidden">
+  <aside class="sidebar">
+    <div class="me">
+      <div class="me-name"><span id="me-username"></span></div>
+      <div class="me-fingerprint" id="me-fingerprint" title="Public key fingerprint — bandingkan manual untuk verifikasi identitas"></div>
+    </div>
+    <div class="add-contact">
+      <input id="contact-input" placeholder="tambah kontak (username)">
+      <button id="add-contact-btn">+</button>
+    </div>
+    <div id="contact-list" class="contact-list"></div>
+  </aside>
+
+  <main class="chat">
+    <div id="chat-header" class="chat-header">Pilih kontak untuk mulai chat</div>
+    <div id="messages" class="messages"></div>
+    <div class="composer">
+      <input type="file" id="file-input" class="hidden">
+      <button id="attach-btn" title="Kirim file terenkripsi">📎</button>
+      <input id="msg-input" placeholder="Tulis pesan..." autocomplete="off">
+      <button id="send-btn">Kirim</button>
+    </div>
+  </main>
+</div>
+
+<script src="/js/crypto.js"></script>
+<script type="module">
+  import sodium from '/vendor/libsodium/modules-esm/libsodium-wrappers.mjs';
+  sodium.ready.then(() => window.sodium.onload(sodium));
+</script>
+<script src="/js/app.js"></script>
+</body>
+</html>
